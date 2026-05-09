@@ -1,0 +1,12 @@
+# Path to the Caddyfile on the host
+CADDYFILE="/opt/apps/caddy/config/Caddyfile"
+
+# Name of the Caddy Docker container
+CADDY_CONTAINER="caddy"
+
+# Name of the Caddyfile snippet to import for wildcard TLS
+WILDCARD_SNIPPET="my_wildcard"
+
+# Base domains covered by the wildcard cert
+# Subdomains and apex of each will auto-apply the snippet
+WILDCARD_DOMAINS=("example.com" "example.net")

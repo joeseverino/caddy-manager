@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="1.0.0"
+SCRIPT_DIR="$(dirname "$(realpath "$0")")"
+CONFIG_FILE="${SCRIPT_DIR}/caddy-manager.conf"
+
+[[ -f "$CONFIG_FILE" ]] || CONFIG_FILE="/etc/caddy-manager.conf"
+[[ -f "$CONFIG_FILE" ]] || {
+    echo "Config not found. Copy caddy-manager.conf.example to caddy-manager.conf and configure it." >&2
+    exit 1
+}
+
+# shellcheck source=/dev/null
+source "$CONFIG_FILE"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+die()     { echo -e "\n${RED}✗  $*${NC}\n" >&2; exit 1; }
+ok()      { echo -e "${GREEN}✓  $*${NC}\n"; }
+info()    { echo -e "${BLUE}→  $*${NC}"; }
+warn()    { echo -e "${YELLOW}⚠  $*${NC}"; }
+section() { echo -e "\n${BOLD}$*${NC}\n"; }
+
+# ─── helpers ──────────────────────────────────────────────────────────────────
+
+matches_wildcard() {
+    local domain="$1"
+    for base in "${WILDCARD_DOMAINS[@]}"; do
+        [[ "$domain" == *".$base" || "$domain" == "$base" ]] && return 0
+    done
+    return 1
+}
+
+port_in_use() {
+    grep -qE "reverse_proxy\s+\S+:$1(\s|$)" "$CADDYFILE"
+}
+
+domain_exists() {
+    grep -qE "^$1 \{" "$CADDYFILE"
+}
+
+backup_caddyfile() {
+    local backup="${CADDYFILE}.bak"
+    cp "$CADDYFILE" "$backup"
+    echo -e "${DIM}  Backed up to $(basename "$backup")${NC}"
+}
+
+reload_caddy() {
+    info "Validating config..."
+    docker exec "$CADDY_CONTAINER" caddy validate --config /etc/caddy/Caddyfile \
+        || die "Config invalid — written but NOT reloaded.\n   Fix manually, then: docker exec $CADDY_CONTAINER caddy reload --config /etc/caddy/Caddyfile"
+    info "Reloading Caddy..."
+    docker exec "$CADDY_CONTAINER" caddy reload --config /etc/caddy/Caddyfile
+    docker exec "$CADDY_CONTAINER" caddy fmt --overwrite /etc/caddy/Caddyfile
+}
+
+# ─── commands ─────────────────────────────────────────────────────────────────
+
+cmd_list() {
+    section "Configured sites"
+
+    local output
+    output="$(awk '
+        /^\(/ { skip=1 }
+        skip && /^\}/ { skip=0; next }
+        skip { next }
+        /^[^ \t(].*\{/ { domain=$1 }
+        /reverse_proxy/ && domain { print domain "|" $2; domain="" }
+        /respond/       && domain { print domain "|[health endpoint]"; domain="" }
+    ' "$CADDYFILE")"
+
+    if [[ -z "$output" ]]; then
+        echo -e "  ${DIM}(none)${NC}\n"
+        return
+    fi
+
+    local max_len=0
+    while IFS='|' read -r dom _; do
+        (( ${#dom} > max_len )) && max_len=${#dom}
+    done <<< "$output"
+
+    while IFS='|' read -r dom upstream; do
+        printf "  ${CYAN}%-*s${NC}  ${DIM}→${NC}  %s\n" "$max_len" "$dom" "$upstream"
+    done <<< "$output"
+    echo ""
+}
+
+do_add() {
+    local domain="$1" upstream="$2"
+
+    domain_exists "$domain" && die "$domain is already in the Caddyfile"
+    [[ "$upstream" != *:* ]] && die "Upstream must be container:port"
+
+    local port="${upstream##*:}"
+    port_in_use "$port" && die "Port $port is already in use — run 'list' to see current sites"
+
+    backup_caddyfile
+
+    if matches_wildcard "$domain"; then
+        info "Domain matches wildcard cert — applying $WILDCARD_SNIPPET"
+        printf '\n%s {\n\timport %s\n\treverse_proxy %s\n}\n' \
+            "$domain" "$WILDCARD_SNIPPET" "$upstream" >> "$CADDYFILE"
+    else
+        warn "Domain does not match wildcard cert — no TLS snippet applied"
+        printf '\n%s {\n\treverse_proxy %s\n}\n' "$domain" "$upstream" >> "$CADDYFILE"
+    fi
+
+    reload_caddy
+    ok "Added $domain → $upstream"
+}
+
+cmd_add() {
+    if [[ $# -ge 2 ]]; then
+        do_add "$1" "$2"
+        return
+    fi
+
+    section "Add site"
+    read -rp "  Domain: " domain
+    [[ -z "$domain" ]] && die "Domain cannot be empty"
+
+    read -rp "  Upstream (container:port): " upstream
+    [[ -z "$upstream" ]] && die "Upstream cannot be empty"
+
+    do_add "$domain" "$upstream"
+}
+
+cmd_remove() {
+    local domain="${1:-}"
+
+    if [[ -z "$domain" ]]; then
+        cmd_list
+        read -rp "Domain to remove: " domain
+        [[ -z "$domain" ]] && die "Domain cannot be empty"
+    fi
+
+    domain_exists "$domain" || die "$domain not found in Caddyfile"
+
+    read -rp "  Remove $domain? [y/N] " confirm
+    [[ "${confirm,,}" != "y" ]] && { echo -e "\nAborted.\n"; exit 0; }
+    echo ""
+
+    backup_caddyfile
+
+    local tmp
+    tmp="$(mktemp)"
+    awk -v d="$domain" '
+        $0 == (d " {") { skip=1; next }
+        skip && /^\}/ { skip=0; next }
+        skip { next }
+        { print }
+    ' "$CADDYFILE" \
+    | awk 'NF || prev { print; prev=NF }' \
+    > "$tmp"
+    mv "$tmp" "$CADDYFILE"
+
+    reload_caddy
+    ok "Removed $domain"
+}
+
+cmd_reload() {
+    echo ""
+    reload_caddy
+    ok "Done"
+}
+
+usage() {
+    echo -e "\n${BOLD}caddy-manager${NC} ${DIM}v${VERSION}${NC} — Caddyfile manager\n"
+    echo -e "${BOLD}Usage:${NC}"
+    echo    "  caddy-manager <command> [arguments]"
+    echo -e "\n${BOLD}Commands:${NC}"
+    printf  "  ${CYAN}%-32s${NC} %s\n" "list"                     "Show all configured sites"
+    printf  "  ${CYAN}%-32s${NC} %s\n" "add [domain] [upstream]"  "Add a new reverse proxy site"
+    printf  "  ${CYAN}%-32s${NC} %s\n" "remove [domain]"          "Remove a site"
+    printf  "  ${CYAN}%-32s${NC} %s\n" "reload"                   "Validate and reload Caddy config"
+    echo -e "\n${BOLD}Examples:${NC}"
+    echo -e "  ${DIM}caddy-manager list"
+    echo -e "  caddy-manager add app.example.com mycontainer:3000"
+    echo -e "  caddy-manager remove app.example.com"
+    echo -e "  caddy-manager reload${NC}"
+    echo ""
+}
+
+# ─── main ─────────────────────────────────────────────────────────────────────
+
+case "${1:-}" in
+    list)   cmd_list                    ;;
+    add)    shift; cmd_add "$@"         ;;
+    remove) shift; cmd_remove "${1:-}"  ;;
+    reload) cmd_reload                  ;;
+    *)      usage                       ;;
+esac
